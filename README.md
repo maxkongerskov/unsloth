@@ -20,61 +20,24 @@ Unsloth is the first desktop app to run and train models.
 </p>
 
 ## ⚡ Get started
-Download the native Unsloth Desktop app for your operating system:
+Download the native Unsloth Desktop app (this fork's build, macOS Apple Silicon):
 <table>
   <tr>
     <td><b>Platform</b></td>
     <td><b>Link</b></td>
   </tr>
   <tr>
-    <td><b>Windows (x64 and ARM64)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Windows.exe'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>macOS</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-MacOS.dmg'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>Linux / Ubuntu (deb)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Ubuntu.deb'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>Linux / Ubuntu (ARM64) (deb)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Ubuntu-ARM64.deb'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>Linux (AppImage)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Linux.AppImage'>Download</a></td>
+    <td><b>macOS (Apple Silicon)</b></td>
+    <td><a href='https://github.com/maxkongerskov/unsloth/releases/latest/download/Unsloth-Desktop-MacOS-arm64.dmg'>Download</a></td>
   </tr>
 </table>
 
-Download from [Unsloth](https://unsloth.ai/download) or [GitHub Releases](https://github.com/unslothai/unsloth/releases).
+Download from [GitHub Releases](https://github.com/maxkongerskov/unsloth/releases). This fork's app is ad-hoc signed (not notarized): on first launch macOS may block it — right-click the app and choose **Open**, or run `xattr -cr /Applications/Unsloth.app`.
 
-Or if you prefer to install manually:
-
-#### macOS, Linux, WSL:
-```bash
-curl -fsSL https://unsloth.ai/install.sh | sh
-```
-
-#### Windows:
-```powershell
-irm https://unsloth.ai/install.ps1 | iex
-```
 #### Docker:
 
 The [Unsloth Docker image](https://hub.docker.com/r/unsloth/unsloth) `unsloth/unsloth` is available on Docker. [Read guide.](https://unsloth.ai/docs/get-started/install/docker)
 
-#### Homebrew:
-```bash
-brew install --cask unsloth
-```
-
-#### Winget (Windows):
-```powershell
-winget install --id UnslothAI.Unsloth -e
-```
-If endpoint protection blocks `irm ... | iex` on a managed PC, use winget.
 
 #### Community:
 
@@ -121,7 +84,7 @@ unsloth start claude --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
 | OpenClaw | `unsloth start openclaw` |
 
 ## 📥 Install
-Unsloth can be used in three ways: **[Unsloth Desktop](https://unsloth.ai/download)**, the desktop app; **[Unsloth Studio](https://unsloth.ai/docs/new/studio/)**, the web UI; or **Unsloth Core**, the code based version.
+Unsloth can be used in three ways: **[Unsloth Desktop](https://github.com/maxkongerskov/unsloth/releases/tag/desktop-app)** (this fork's build), the desktop app; **[Unsloth Studio](https://unsloth.ai/docs/new/studio/)**, the web UI; or **Unsloth Core**, the code based version.
 
 ### Unsloth Desktop (recommended)
 
@@ -131,45 +94,14 @@ Unsloth can be used in three ways: **[Unsloth Desktop](https://unsloth.ai/downlo
     <td><b>Link</b></td>
   </tr>
   <tr>
-    <td><b>Windows (x64 and ARM64)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Windows.exe'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>macOS</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-MacOS.dmg'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>Linux / Ubuntu (deb)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Ubuntu.deb'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>Linux / Ubuntu (ARM64) (deb)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Ubuntu-ARM64.deb'>Download</a></td>
-  </tr>
-  <tr>
-    <td><b>Linux (AppImage)</b></td>
-    <td><a href='https://github.com/unslothai/unsloth/releases/latest/download/Unsloth-Desktop-Linux.AppImage'>Download</a></td>
+    <td><b>macOS (Apple Silicon)</b></td>
+    <td><a href='https://github.com/maxkongerskov/unsloth/releases/latest/download/Unsloth-Desktop-MacOS-arm64.dmg'>Download</a></td>
   </tr>
 </table>
 
 For Desktop's local HTTP port, set `UNSLOTH_DESKTOP_PORT=9000` in its launch environment and fully restart the app. Unset or empty uses `8888`. Choose `1024–65515`. If the port is busy, Desktop tries the next 20. It rejects ranges with browser-restricted ports. This covers backend restarts after updates. `unsloth studio -p` and LAN use separate ports.
 
 ### Unsloth Studio (web UI)
-
-#### macOS, Linux, WSL:
-```bash
-curl -fsSL https://unsloth.ai/install.sh | sh
-```
-
-#### Windows:
-```powershell
-irm https://unsloth.ai/install.ps1 | iex
-```
-
-#### Homebrew:
-```bash
-brew install --cask unsloth
-```
 
 #### Docker
 Use our [Docker image](https://hub.docker.com/r/unsloth/unsloth) ```unsloth/unsloth```. On Linux and Mac, set up GPU access once with
