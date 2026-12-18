@@ -265,7 +265,9 @@ export function ExportPage() {
 
   const hardware = useHardwareInfo();
   // On Mac, GGUF LoRA adapters ship through the LoRA method's toggle, not the GGUF method.
-  const isMacHost = usePlatformStore((s) => s.deviceType) === "mac";
+  const deviceType = usePlatformStore((s) => s.deviceType);
+  const isMacHost = deviceType === "mac";
+  const isWindowsHost = deviceType === "windows";
   const torchaoUnavailable = !hardware.torchaoExportSupported;
   const hasNvidia = hardware.cuda != null && hardware.rocm == null;
   // Only gray out on an authoritative unsupported response.
@@ -285,6 +287,12 @@ export function ExportPage() {
   );
   // Only where the full install brings export: without a GPU it trains on CPU and still cannot export.
   const offerFullInstall = canUpgrade && hardware.exportUnsupportedReason === "no_torch";
+  // A LoRA checkpoint of a Studio QAT run exports in the scheme it trained with.
+  const qatScheme =
+    sourceMode === "checkpoint"
+      ? (models.find((m) => m.name === selectedModelIdx && m.peft_type)
+          ?.qat_scheme ?? null)
+      : null;
   const availableFormats = useMemo<MergedFormatOption[]>(
     () =>
       MERGED_FORMATS.filter((f) => {
@@ -292,9 +300,15 @@ export function ExportPage() {
         // torchao is hidden on NVIDIA, macOS/MLX and where torchao cannot load.
         if (f.backend === "torchao")
           return !hasNvidia && !isMacHost && !torchaoUnavailable;
+        if (f.backend === "qat")
+          return qatScheme != null && !isMacHost && !torchaoUnavailable;
         return true;
-      }),
-    [hasNvidia, isMacHost, torchaoUnavailable],
+      }).map((f) =>
+        f.backend === "qat" && qatScheme
+          ? { ...f, label: `${f.label} (${qatScheme})` }
+          : f,
+      ),
+    [hasNvidia, isMacHost, torchaoUnavailable, qatScheme],
   );
   const toggleFormat = useCallback((value: string) => {
     setSelectedFormats((prev) =>
@@ -832,6 +846,7 @@ export function ExportPage() {
       sourceBaseModelName,
       selectedModelIdx,
       checkpoint,
+      isWindowsHost ? "\\" : "/",
     );
     if (
       exportMethod === "gguf" &&
@@ -861,6 +876,7 @@ export function ExportPage() {
     checkpoint,
     exportMethod,
     isMacHost,
+    isWindowsHost,
     localMetaById,
     loraAsGguf,
     modelSource,
@@ -882,7 +898,11 @@ export function ExportPage() {
     !isMacHost;
 
   // REAP prunes the full model before a merged or full-model GGUF export (torch backends only).
+  // REAP merges the adapter, which the trained QAT scheme export needs kept.
+  const qatSelected =
+    exportMethod === "merged" && selectedFormats.includes("qat");
   const reapMethodApplies =
+    !qatSelected &&
     !isMacHost &&
     !isDecision &&
     !exportUnsupported &&

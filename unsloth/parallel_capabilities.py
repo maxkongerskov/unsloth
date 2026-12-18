@@ -150,6 +150,9 @@ def _cp_router_aux_formed(q) -> bool:
     )
 
 
+FSDP2_MUONS = ("muon", "unslothmuon", "muon_8bit", "unslothmuon_8bit")
+
+
 RULES = (
     Rule(
         "cp x pp",
@@ -314,11 +317,14 @@ RULES = (
     Rule(
         "fsdp2 / tp x optimizer",
         "Muon under native FSDP2 or tensor parallel",
-        lambda q: (q.fsdp2 or q.tp > 1) and "muon" in q.optim and q.optim != "torch.optim.muon",
+        lambda q: "muon" in q.optim
+        and q.optim != "torch.optim.muon"
+        and (q.tp > 1 or (q.fsdp2 and q.optim not in FSDP2_MUONS)),
         "Muon orthogonalizes each weight matrix, and every rank holds only a shard of it, so a Muon that "
-        "reads the local tensors would orthogonalize the shards",
-        "torch.optim.Muon (it steps DTensor shards as whole matrices), adamw_torch / adamw_8bit, or DDP "
-        "(dp without fsdp) for another Muon",
+        "reads the local tensors would orthogonalize the shards. Unsloth's Muon gathers FSDP2 rows "
+        "to an owner rank for both momentum formats, but does not gather tensor parallel shards",
+        "torch.optim.Muon (it steps DTensor shards as whole matrices), optim = 'muon' under FSDP2, "
+        "adamw_torch / adamw_8bit, or DDP (dp without fsdp) for another Muon",
     ),
     Rule(
         "fsdp2 x optimizer",
@@ -2308,20 +2314,45 @@ def _pending_expert_lora(model, peft_config) -> bool:
     return any(n.split(".")[-1] in targets or n in targets for n, _ in experts)
 
 
+# TRL trainers that always generate through a vLLM server: their configs have no use_vllm, and their merged
+# weight sync sends rank 0's parameters (one rank's experts under ep, permuted shards under tp).
+_ALWAYS_VLLM = ("AsyncGRPOTrainer", "AsyncDistillationTrainer")
+_ALWAYS_VLLM_ARGS = ("AsyncGRPOConfig", "AsyncDistillationConfig")
+
+
+def _always_vllm(trainer_cls, args) -> bool:
+    names = {c.__name__.removeprefix("Unsloth") for c in getattr(trainer_cls, "__mro__", ())}
+    names.update(c.__name__.removeprefix("Unsloth") for c in type(args).__mro__)
+    return any(n in names for n in _ALWAYS_VLLM + _ALWAYS_VLLM_ARGS)
+
+
 def _optimizer_name(args, optimizer = None):
     if optimizer is not None:
-        inner = getattr(optimizer, "optimizer", optimizer)
+        inner = (
+            optimizer if isinstance(optimizer, type) else getattr(optimizer, "optimizer", optimizer)
+        )
         torch_muon = getattr(sys.modules.get("torch.optim"), "Muon", None)
-        if torch_muon is not None and isinstance(inner, torch_muon):
+        if torch_muon is not None and (inner is torch_muon or isinstance(inner, torch_muon)):
             # DTensor math: its Newton-Schulz matmuls run on the whole matrix, so shards step exactly.
             return "torch.optim.muon"
-        return type(inner).__name__.lower()
+        if isinstance(inner, type):
+            return inner.__name__.lower()
+        name = type(inner).__name__.lower()
+        if getattr(inner, "_unsloth_muon_sr", False) and name == "unslothmuon":
+            return "unslothmuon_8bit" if inner.__dict__.get("momentum_8bit", False) else name
+        if "muon" in name and name in FSDP2_MUONS:
+            # Another library's class named like Unsloth's Muon: keep it apart.
+            return f"{type(inner).__module__}.{name}".lower()
+        return name
     optim = getattr(args, "optim", "") if args is not None else ""
     optim = str(getattr(optim, "value", optim) or "").lower()
     optim_args = str(getattr(args, "optim_args", None) or "").replace(" ", "")
     if optim == "adamw_torch" and ",unsloth_adamw_4bit=" in f",{optim_args}":
         return "adamw_4bit_unsloth"
     if optim in ("adamw_torch", "adamw_torch_fused") and ",unsloth_muon=" in f",{optim_args}":
+        items = {item.partition("=")[0]: item.partition("=")[2] for item in optim_args.split(",")}
+        if items.get("momentum_8bit", "").lower() in ("1", "true", "yes"):
+            return "muon_8bit"
         return "muon"
     return optim
 
@@ -2372,7 +2403,9 @@ def query_from(
         ep = getattr(layout, "ep", 1),
         fsdp2 = bool(getattr(layout, "fsdp2", False)),
         vllm = bool(
-            getattr(model, "vllm_engine", None) is not None or getattr(args, "use_vllm", False)
+            getattr(model, "vllm_engine", None) is not None
+            or getattr(args, "use_vllm", False)
+            or _always_vllm(trainer_cls, args)
         ),
         vllm_ep = getattr(getattr(model, "vllm_engine", None), "_unsloth_expert_parallel", None)
         == getattr(layout, "ep", 1),
@@ -2424,7 +2457,7 @@ def refuse_ep_shard_unaware_optimizer(
     optimizer = None,
 ):
     """Trainer.__init__ under expert parallel with a prebuilt optimizer (Trainer(optimizers = (opt, ...))): the
-    "ep x optimizer" rule on the optimizer actually passed (check_layout reads only args.optim)."""
+    "ep x optimizer" rule on the instance instead of the configured name or class."""
     if optimizer is None or getattr(layout, "ep", 1) <= 1:
         return
     query = query_from(layout, trainer_cls, model, args, optimizer = optimizer)

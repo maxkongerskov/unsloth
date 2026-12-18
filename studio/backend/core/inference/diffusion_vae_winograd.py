@@ -17,9 +17,17 @@ bf16 / fp16, channels-last input, and only once both hold for this process:
     card that pairs frames, also at two (each depth binds its own verdict), persisted in the probe cache
     (``diffusion_vae_winograd_cuda.json``) keyed by card, driver, torch / Triton / cuDNN and these sources;
   * warm kernels: the race (or, for a stored verdict, an idle warm-up) has launched every kernel in this process, so no
-    user request ever compiles Triton. Until then the conv stays on cuDNN (counted ``fallback_cold``).
+    user request ever compiles Triton. Until then the conv stays on cuDNN (counted ``fallback_cold``). When every
+    verdict is stored and an earlier process recorded the kernels' Triton cache files (still on disk), the warm-up
+    only loads them, so it runs right after load on the idle thread, without waiting for an idle spell.
 The transformed input is built per band of tile rows, so the workspace stays under ``WORKSPACE_MIB`` at any resolution
 or tile size; a call that cannot get its workspace falls back to cuDNN.
+
+Seeded replay: Winograd and cuDNN round differently, so a load's routing is fixed at its first decode. The verdicts
+bound and the warm state at that moment hold for the life of the load; a race that lands later is persisted and
+binds from the next load, and a warm-up that lands later serves the next load too. A returning process (every
+verdict stored, kernels cached) waits up to ``LATCH_WARM_WAIT_S`` at its first decode for the cached warm-up, so it
+routes the same as every other returning process.
 
 ``UNSLOTH_VAE_WINOGRAD_CUDA``: ``0`` off (cuDNN everywhere), ``1`` every eligible conv once warm (no race), unset = the
 raced verdict. ``UNSLOTH_VAE_WINOGRAD_CUDA_WORKSPACE_MIB`` caps the workspace (default 256)."""
@@ -79,6 +87,15 @@ _ATTR = "_unsloth_wino_cuda"
 # conv -> (weight key, (36, K) filter scales); outside the module so a deep copy never carries a source-card tensor
 _SCALES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _LAST_CALL: list = [0.0]
+# Per-load routing latch (seeded replay): bind_at_load stamps each planned conv with a load number; the first call of
+# that load snapshots the warm set, and each conv keeps the verdict it had at its first call of the load.
+_LOAD_ATTR = "_unsloth_wino_load"
+_LATCH_ATTR = "_unsloth_wino_latch"
+_LOADS: list = [0]
+_LOAD_WARM: dict = {}  # load number -> frozenset of (device index, dtype name) warm at the load's first decode
+_LOAD_WARM_KEEP = 64
+# A returning process's cached warm-up takes 0.3-1.8 s and starts at load: the first decode waits at most this long.
+LATCH_WARM_WAIT_S = 10.0
 
 
 def mode() -> str:
@@ -238,6 +255,7 @@ def conv3d(
     scale: Any,
     bias: Any = None,
     budget: Optional[int] = None,
+    fp32_accum: bool = True,
 ) -> Any:
     """``F.conv3d(x, weight, bias, 1, (0, 1, 1))`` for a channels-last 3x3x3 conv, batch 1 (see :func:`eligible`)."""
     mod = kernels()
@@ -245,7 +263,9 @@ def conv3d(
         raise RuntimeError("Winograd kernels unavailable: " + str(_STATE["import_error"]))
     # Triton launches on the current device and stream: pin the operand's card. cuBLAS must accumulate in fp32 even
     # where a speed tier turned on fp16 accumulation process-wide (the products are scaled for an fp32 sum).
-    with _on_card(x), _fp32_accumulation():
+    import contextlib
+
+    with _on_card(x), _fp32_accumulation() if fp32_accum else contextlib.nullcontext():
         return _conv3d(mod, x, weight, scale, bias, budget)
 
 
@@ -354,9 +374,67 @@ def bind(
 
 
 def unbind(conv: Any) -> None:
-    if hasattr(conv, _ATTR):
-        delattr(conv, _ATTR)
+    for attr in (_ATTR, _LOAD_ATTR, _LATCH_ATTR):
+        if hasattr(conv, attr):
+            delattr(conv, attr)
     _SCALES.pop(conv, None)
+
+
+def _new_load(convs: Any) -> int:
+    """Stamp a load's convs with a fresh load number (their routing latches again at its first decode)."""
+    with _LOCK:
+        _LOADS[0] += 1
+        load = _LOADS[0]
+    for conv in convs:
+        try:
+            setattr(conv, _LOAD_ATTR, load)
+            if hasattr(conv, _LATCH_ATTR):
+                delattr(conv, _LATCH_ATTR)
+        except AttributeError:
+            pass
+    return load
+
+
+def _await_cached_warm(key: tuple) -> None:
+    """A returning process's cached warm-up still in flight at the first decode: wait for it (bounded), so this load
+    routes like every other returning process instead of on how long the denoise took."""
+    job = _JOB[0]
+    if job is None or not job.fast or key in _WARM:
+        return
+    deadline = time.monotonic() + LATCH_WARM_WAIT_S
+    while (
+        key not in _WARM
+        and _JOB[0] is job
+        and job.fast
+        and not job.cancelled
+        and _STATE["failed"] is None
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.02)
+
+
+def _latched(conv: Any, load: int, verdict: Any, key: Optional[tuple]) -> tuple:
+    """(verdict, warm set) this conv routes on for the rest of load ``load``: frozen at its first call of the load."""
+    latch = getattr(conv, _LATCH_ATTR, None)
+    if latch is not None and latch[0] == load:
+        return latch[1], latch[2]
+    with _LOCK:
+        warm = _LOAD_WARM.get(load)
+    if warm is None:
+        if key is not None:
+            _await_cached_warm(key)
+        with _LOCK:
+            warm = _LOAD_WARM.get(load)
+            if warm is None:
+                warm = _LOAD_WARM[load] = frozenset(_WARM)
+                _STATS["latched_loads"] = _STATS.get("latched_loads", 0) + 1
+                while len(_LOAD_WARM) > _LOAD_WARM_KEEP:
+                    _LOAD_WARM.pop(next(iter(_LOAD_WARM)))
+    try:
+        setattr(conv, _LATCH_ATTR, (load, verdict, warm))
+    except AttributeError:
+        pass
+    return verdict, warm
 
 
 def _scale_for(conv: Any, weight: Any, bound: float) -> Any:
@@ -382,7 +460,8 @@ def maybe_conv(
     """The Winograd conv of ``x`` (already causally padded in time) when this conv's verdict, warm kernels, shape and
     memory allow it; else None and the caller runs cuDNN. Never raises."""
     bound_verdict = getattr(conv, _ATTR, None)
-    if bound_verdict is None:
+    load = getattr(conv, _LOAD_ATTR, None)
+    if bound_verdict is None and load is None:
         return None
     torch = _torch()
     if _compiling_or_capturing(torch):
@@ -391,6 +470,20 @@ def maybe_conv(
     m = mode()
     if m == "off" or _STATE["failed"] is not None:
         return None
+    warm = _WARM
+    if load is not None:
+        # the routing this load's first decode saw (verdicts raced or kernels warmed later serve the next load)
+        try:
+            key = (
+                (_index(x.device), _dtype_name(x.dtype))
+                if getattr(x.device, "type", None) == "cuda"
+                else None
+            )
+        except Exception:  # noqa: BLE001
+            key = None
+        bound_verdict, warm = _latched(conv, load, bound_verdict, key)
+        if bound_verdict is None:
+            return None
     try:
         index, dname, min_hw, bound, min_d = bound_verdict[:5]
         if x.shape[2] < min_d:
@@ -422,7 +515,7 @@ def maybe_conv(
         ):
             COUNTS["fallback_shape"] += 1
             return None
-        if (index, dname) not in _WARM:
+        if (index, dname) not in warm:
             COUNTS["fallback_cold"] += 1
             return None
         weight = conv.weight
@@ -500,6 +593,9 @@ _STATS: dict = {
     "skipped": 0,
     "errors": 0,
     "warmed": 0,
+    "fast_warms": 0,
+    "warm_ms": None,
+    "latched_loads": 0,
     "last": {},
 }
 
@@ -805,8 +901,9 @@ def bind_at_load(
     logger: Any = None,
     start: bool = True,
 ) -> dict:
-    """Lookup only: bind stored verdicts, then queue an idle job that races what is missing and warms the kernels.
-    Never races or compiles on the load thread, never raises."""
+    """Lookup only: bind stored verdicts, then queue an idle job that races what is missing and warms the kernels
+    (at once when nothing is missing and the kernels are in the Triton cache). Never races or compiles on the load
+    thread, never raises."""
     vae = getattr(pipe_or_vae, "vae", None) or pipe_or_vae
     # the pipeline names the execution card when offload parks the VAE on the host at load
     pipe = pipe_or_vae if vae is not pipe_or_vae else None
@@ -818,6 +915,7 @@ def bind_at_load(
                 unbind(conv)
             return out
         device, dtype, card, plan = planned
+        _new_load({id(conv): conv for _, pairs, _ in plan.values() for conv, _ in pairs}.values())
         records: dict = {}
         missing = []
         for skey in plan:
@@ -840,9 +938,20 @@ def bind_at_load(
         need_warm = (_index(device), _dtype_name(dtype)) not in _WARM and _any_winograd(
             out["verdicts"]
         )
+        # Every verdict stored and the kernels already in the Triton cache (an earlier process warmed them): the
+        # warm-up only loads them, so it runs now instead of waiting for an idle spell the first clip never leaves.
+        fast = (
+            not missing
+            and (_index(device), _dtype_name(dtype)) not in _WARM
+            and (need_warm or mode() == "on")
+            and _kernels_cached(card, dtype)
+        )
+        if fast:
+            out["warm"] = "now: kernels cached"
         if missing or need_warm or mode() == "on":
             out["queued"] = (
-                queue_idle(device, dtype, card, plan, records, missing, logger, start) is not None
+                queue_idle(device, dtype, card, plan, records, missing, logger, start, fast)
+                is not None
             )
         _STATS["last"] = out
         _log(logger, out)
@@ -854,34 +963,141 @@ def bind_at_load(
 
 def warm(device: Any, dtype: Any) -> None:
     """Launch every kernel once on tiny inputs (loads them from the Triton cache or compiles them) off the request path."""
+    import contextlib
+
     torch = _torch()
-    x = _input(16, 3, 8, 8, device, dtype, 1)
-    g = torch.Generator(device = device).manual_seed(
-        2
-    )  # never the global RNG: this runs beside renders
-    w = (
-        torch.randn((16, 16, 3, 3, 3), generator = g, device = device, dtype = torch.float32)
-        .mul_(0.05)
-        .to(dtype)
-    )
-    scale = weight_scale(w, 4.0)
-    conv3d(x, w, scale)
-    conv3d(
-        x, w, scale, w[:, 0, 0, 0, 0].contiguous()
-    )  # the bias variant of unpack: a biased call never compiles
-    if getattr(device, "type", None) == "cuda":
-        torch.cuda.current_stream(device).synchronize()
+    # Own stream: the sync waits for these launches only, not a render queued on the card, so the capture hold is short.
+    stream = torch.cuda.Stream(device = device) if getattr(device, "type", None) == "cuda" else None
+    with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+        x = _input(16, 3, 8, 8, device, dtype, 1)
+        g = torch.Generator(device = device).manual_seed(
+            2
+        )  # never the global RNG: this runs beside renders
+        w = (
+            torch.randn((16, 16, 3, 3, 3), generator = g, device = device, dtype = torch.float32)
+            .mul_(0.05)
+            .to(dtype)
+        )
+        scale = weight_scale(w, 4.0)
+        # No fp32 accumulation scope: its flag is process-wide and this runs beside renders; the output is discarded.
+        conv3d(x, w, scale, fp32_accum = False)
+        # bias variant of unpack: a biased call never compiles
+        conv3d(x, w, scale, w[:, 0, 0, 0, 0].contiguous(), fp32_accum = False)
+    if stream is not None:
+        stream.synchronize()
     _WARM.add((_index(device), _dtype_name(dtype)))
     _STATS["warmed"] += 1
 
 
 IDLE_S = 10.0
 _POLL_S = 0.25
+# A cached-kernel warm-up held off by CUDA graph captures this many polls falls back to the idle wait.
+_FAST_TRIES = 40
 _JOB: list = [None]
+_KERNEL_NAMES = ("_wino_weight", "_wino_pack", "_wino_unpack")
+
+
+def _warm_key(dtype: Any) -> str:
+    return f"warm|{_dtype_name(dtype)}"
+
+
+def _prepare_triton() -> None:
+    """Triton's per-process CPU work for a first load (hashing its own sources, importing gluon), done before the
+    capture hold so a cached warm-up holds the card only for its launches (1.75 s -> 0.26 s on an A100)."""
+    try:
+        from triton.runtime.cache import triton_key
+        triton_key()
+        import triton.experimental.gluon  # noqa: F401
+    except Exception:  # noqa: BLE001 - an older Triton: the warm-up pays it under the hold
+        pass
+
+
+def _triton_setup() -> dict:
+    """What decides a Triton cache hit beyond the sources: its cache dir and every TRITON_* setting."""
+    from .diffusion_vae_prebuild import _triton_cache_dir
+    return {
+        "cache_dir": _triton_cache_dir(),
+        "env": sorted([k, v] for k, v in os.environ.items() if k.startswith("TRITON_")),
+    }
+
+
+def _kernel_files(index: Optional[int] = None) -> Optional[list]:
+    """Triton cache files (with group manifests) of every kernel this process launched on card ``index`` (None: a
+    kernel never ran there, or no file cache)."""
+    mod = kernels()
+    if mod is None:
+        return None
+    files: set = set()
+    for name in _KERNEL_NAMES:
+        fn = getattr(mod, name, None)
+        caches = getattr(fn, "device_caches", None)
+        tables = (
+            [e[0] for d, e in list(caches.items()) if index is None or d == index]
+            if caches is not None
+            else list((getattr(fn, "cache", None) or {}).values())
+        )
+        found = [
+            str(path)
+            for table in tables
+            for compiled in dict(table).values()
+            for path in (getattr(compiled, "metadata_group", None) or {}).values()
+        ]
+        if not found:
+            return None
+        files.update(found)
+        # Triton finds an entry through its __grp__ manifest
+        files.update(
+            os.path.join(os.path.dirname(f), "__grp__" + os.path.basename(f))
+            for f in found
+            if f.endswith(".json")
+        )
+    return sorted(files)
+
+
+def _kernels_cached(card: str, dtype: Any) -> bool:
+    """An earlier process on this card / driver / Triton / sources and Triton cache setup warmed these kernels and
+    their cache files are still on disk, so a warm-up loads them and never compiles. Never raises."""
+    try:
+        if os.environ.get("TRITON_ALWAYS_COMPILE", "0") not in ("", "0"):
+            return False
+        rec = _store().get(card, _warm_key(dtype))
+        if not isinstance(rec, dict) or rec.get("triton") != _triton_setup():
+            return False
+        files = rec.get("files")
+        return bool(files) and all(isinstance(f, str) and os.path.isfile(f) for f in files)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _note_cached(
+    card: str,
+    dtype: Any,
+    device: Any = None,
+) -> None:
+    """After a warm-up: record where Triton cached the kernels, for the next process. Never raises."""
+    try:
+        if _kernels_cached(card, dtype):
+            return
+        files = _kernel_files(None if device is None else _index(device))
+        if files and all(os.path.isfile(f) for f in files):
+            _store().put(card, _warm_key(dtype), {"files": files, "triton": _triton_setup()})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class _IdleJob:
-    def __init__(self, device, dtype, card, plan, records, missing, logger) -> None:
+    def __init__(
+        self,
+        device,
+        dtype,
+        card,
+        plan,
+        records,
+        missing,
+        logger,
+        fast = False,
+    ) -> None:
+        self.fast = bool(fast)  # warm now (cached kernels), no idle wait
         self.device = device
         self.dtype = dtype
         self.card = card
@@ -936,8 +1152,8 @@ def _wait_idle(job: _IdleJob) -> bool:
 def _empty_cache_outside_capture() -> None:
     """``empty_cache`` is process-wide: skipped while a CUDA graph records anywhere (the next spell frees it)."""
     try:
-        from .diffusion_cuda_graph import run_if_capture_idle
-        run_if_capture_idle(_torch().cuda.empty_cache)
+        from .diffusion_cuda_graph import empty_cache_synced, run_if_capture_idle
+        run_if_capture_idle(empty_cache_synced)
     except Exception:  # noqa: BLE001 - memory hand-back is best effort
         pass
 
@@ -959,22 +1175,40 @@ def run_idle_job(job: _IdleJob) -> None:
 
     try:
         key = (_index(job.device), _dtype_name(job.dtype))
+        tries = 0
+        if job.fast:
+            _prepare_triton()
         while key not in _WARM and not job.cancelled:
-            if not _wait_idle(job):
+            if not job.fast and not _wait_idle(job):
                 return
             try:
                 with hold_device_off_capture(key[0]) as safe:
                     if not safe:
-                        continue  # a capture records on this card: retry in a later idle spell
+                        # a capture records on this card: retry shortly (cached kernels), else in a later idle spell
+                        tries += 1
+                        job.fast = job.fast and tries < _FAST_TRIES
+                        if job.fast:
+                            time.sleep(_POLL_S)
+                        continue
+                    t0 = time.perf_counter()
                     with torch.no_grad(), _device_scope(job.device):
                         warm(job.device, job.dtype)
+                    _STATS["warm_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                    _STATS["fast_warms"] += int(job.fast)
             except Exception as exc:  # noqa: BLE001 - kernels that cannot run: cuDNN for good
-                if _is_oom(exc):  # a full card, not a broken kernel: the next load retries
+                if _is_oom(
+                    exc
+                ):  # a full card, not a broken kernel: retry at idle, else the next load does
                     _STATS["skipped"] += 1
+                    if job.fast:
+                        job.fast = False
+                        continue
                     return
                 _STATE["failed"] = f"warm-up {type(exc).__name__}: {str(exc)[:160]}"
                 _STATS["errors"] += 1
                 return
+            if key in _WARM:
+                _note_cached(job.card, job.dtype, job.device)
         while job.left and not job.cancelled:
             if not _wait_idle(job):
                 return
@@ -987,6 +1221,10 @@ def run_idle_job(job: _IdleJob) -> None:
                         raise RaceAborted
                     with torch.no_grad(), _device_scope(job.device):
                         rec = race_one(conv, norm, shape, job.device, job.dtype, abort)
+                        if "winograd" in rec and not job.cancelled:
+                            # publishing reads the norms' device tensors (act_bound): keep it inside the hold
+                            job.records[skey] = rec
+                            _apply(job.plan, job.records, job.device, job.dtype)
             except RaceAborted:
                 job.aborts += 1
                 continue
@@ -1003,10 +1241,8 @@ def run_idle_job(job: _IdleJob) -> None:
                 return
             if "winograd" in rec:
                 _STATS["races"] += 1
-                job.records[skey] = rec
                 if _store().put(job.card, skey, rec):
                     _STATS["stored"] += 1
-                _apply(job.plan, job.records, job.device, job.dtype)
             else:
                 _STATS["skipped"] += 1
             job.done[skey] = rec
@@ -1028,9 +1264,10 @@ def queue_idle(
     missing,
     logger = None,
     start: bool = True,
+    fast: bool = False,
 ) -> Optional[_IdleJob]:
     try:
-        job = _IdleJob(device, dtype, card, plan, records, missing, logger)
+        job = _IdleJob(device, dtype, card, plan, records, missing, logger, fast)
         cancel_idle()
         with _LOCK:
             _JOB[0] = job
@@ -1098,7 +1335,19 @@ def reset() -> None:
     cancel_idle()
     with _LOCK:
         _WARM.clear()
+        _LOAD_WARM.clear()
         _STATE["failed"] = None
-        _STATS.update(races = 0, stored_hits = 0, stored = 0, skipped = 0, errors = 0, warmed = 0, last = {})
+        _STATS.update(
+            races = 0,
+            stored_hits = 0,
+            stored = 0,
+            skipped = 0,
+            errors = 0,
+            warmed = 0,
+            fast_warms = 0,
+            warm_ms = None,
+            latched_loads = 0,
+            last = {},
+        )
         _STORE[0] = None
     reset_counts()
