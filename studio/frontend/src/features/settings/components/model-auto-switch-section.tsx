@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useState } from "react";
 import {
   AUTO_SWITCH_UPDATED_EVENT,
   type OpenAIAutoSwitchSettings,
@@ -15,7 +15,6 @@ import {
   subscribeOpenAIAutoSwitchSettings,
   updateOpenAIAutoSwitchSettings,
 } from "../api/openai-auto-switch";
-import { followSavedIdleDraft } from "./idle-draft";
 import { SettingsRow } from "./settings-row";
 import { SettingsSection } from "./settings-section";
 
@@ -263,21 +262,10 @@ export function ModelAutoSwitchSection({
   const [isSaving, setIsSaving] = useState(false);
 
   // Live: another control writing the same setting (Settings → Agents → Keep model loaded)
-  // shows up here at once. The idle draft follows only while it still shows the saved value,
-  // so a number being typed is never replaced.
-  const settingsRef = useRef(settings);
-  useEffect(() => {
-    settingsRef.current = settings;
-  }, [settings]);
+  // shows up here at once. A number being typed is never replaced: while the user is
+  // editing, the draft is idleEdit and the derived saved value stays hidden behind it.
   useEffect(
-    () =>
-      subscribeOpenAIAutoSwitchSettings((next) => {
-        const previous = settingsRef.current;
-        setDraftIdleSeconds((draft) =>
-          followSavedIdleDraft(draft, previous, next),
-        );
-        setSettings(next);
-      }),
+    () => subscribeOpenAIAutoSwitchSettings((next) => setSettings(next)),
     [],
   );
 
